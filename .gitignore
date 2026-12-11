@@ -4,3 +4,5 @@
 data/*.xlsx
 outpout/
 *.zip
+rapport/*.html
+rapport/*_files/

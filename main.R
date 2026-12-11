@@ -12,9 +12,15 @@ frequences        <- c("mois", "trimestre", "semestre")
 # La prednisone (H02AB07) reste dans le parsing mais n'est pas modélisée.
 atc_modeles       <- c("H02AB06", "N05AN01", "N05AH04", "N06BA04", "C09CA03")
 min_jours_rupture <- 1        # jours de rupture minimaux pour qu'une période soit "en rupture"
-split             <- "premiere_rupture"   # ou une date fixe, ex. "2022-01-01"
+# Découpage commun à tous les ATC et fréquences : les fréquences sont comparées sur
+# les mêmes ruptures. "premiere_rupture" : test à partir de la première rupture de
+# l'ATC (aucune rupture vue à l'apprentissage, mais périodes de test différentes).
+split             <- "2022-01-01"
 date_defaut       <- "2022-01-01"         # ATC sans rupture, ou première rupture trop précoce
 min_train_annees  <- 3
+quantiles_seuil   <- c(0.80, 0.90, 0.95)   # seuils du Matrix Profile testés (NULL : config/parametres_mp.csv)
+generer_pdf       <- TRUE#TRUE FALSE     # un PDF par variante et fréquence (outpout/graphiques)
+generer_rapport   <- TRUE     # rapport HTML de comparaison (outpout/rapport_comparaison.html, Quarto requis)
 
 # -----------------------------------------------------------------------------
 # 1. Données
@@ -48,6 +54,7 @@ resultats <- run_grille_mp(
   series, ruptures, parametres, periodes_ref,
   modes = "ab", exclure_covid = c(FALSE, TRUE),
   pretraitements = pretraitements_defaut, normalisations_pretraitement = "brute",
+  quantiles_seuil = quantiles_seuil,
   split = split, date_defaut = date_defaut, min_train_annees = min_train_annees
 )
 
@@ -80,6 +87,39 @@ if (!is.null(evaluation)) {
   write_csv(evaluation$resume, "outpout/resultats/evaluation_resume.csv", na = "")
 }
 
+# Données du rapport HTML (non diffusé : contient les dates de rupture)
+saveRDS(ruptures, "outpout/resultats/ruptures.rds")
+saveRDS(periodes_ref, "outpout/resultats/periodes_ref.rds")
+
 # Un PDF par variante et fréquence (une page par ATC)
-sauver_graphiques(resultats, ruptures, periodes_ref, dir = "outpout/graphiques",
-                  y_lab = "Boîtes délivrées / jour")
+if (generer_pdf) {
+  sauver_graphiques(resultats, ruptures, periodes_ref, dir = "outpout/graphiques",
+                    y_lab = "Boîtes délivrées / jour")
+}
+
+# -----------------------------------------------------------------------------
+# 5. Rapport HTML de comparaison (un seul fichier autonome)
+# -----------------------------------------------------------------------------
+# Package R `quarto` si présent, sinon l'outil en ligne de commande. Les messages de
+# Quarto sont affichés : en cas d'erreur, la ligne fautive du .qmd y est indiquée.
+if (generer_rapport) {
+  qmd <- "rapport/rapport_comparaison.qmd"
+  dir_res <- normalizePath("outpout/resultats", winslash = "/")
+  ok <- tryCatch({
+    if (requireNamespace("quarto", quietly = TRUE) && !is.null(quarto::quarto_path())) {
+      quarto::quarto_render(qmd, execute_params = list(dir_resultats = dir_res), quiet = FALSE)
+      TRUE
+    } else if (nzchar(Sys.which("quarto"))) {
+      statut <- system2("quarto", c("render", shQuote(qmd), "-P", shQuote(paste0("dir_resultats:", dir_res))))
+      statut == 0
+    } else {
+      message("Quarto introuvable : rapport HTML non généré (Quarto est fourni avec RStudio, sinon https://quarto.org).")
+      FALSE
+    }
+  }, error = function(e) { message("Échec du rendu du rapport : ", conditionMessage(e)); FALSE })
+  if (isTRUE(ok) && file.exists("rapport/rapport_comparaison.html")) {
+    file.copy("rapport/rapport_comparaison.html", "outpout/rapport_comparaison.html", overwrite = TRUE)
+    file.remove("rapport/rapport_comparaison.html")
+    message("Rapport : outpout/rapport_comparaison.html")
+  }
+}

@@ -20,7 +20,9 @@ La prednisone (H02AB07) reste dans le dépôt de parsing mais n'est pas modélis
 │   ├── modele_mp.R     # Matrix Profile (implémentation native), découpage apprentissage / test
 │   ├── pretraitement.R # prétraitements avant détection : résidus SARIMA / STL + ETS, série désaisonnalisée STL
 │   ├── evaluation.R    # sensibilité, délai, fausses alertes, précision / rappel par période
-│   └── graphiques.R    # graphique commun à tous les modèles
+│   └── graphiques.R    # graphique commun à tous les modèles (PDF)
+├── rapport/
+│   └── rapport_comparaison.qmd  # rapport HTML de comparaison (Quarto)
 ├── config/
 │   ├── periodes_reference.csv   # période COVID (dates à ajuster)
 │   └── parametres_mp.csv        # configurations du Matrix Profile
@@ -33,8 +35,11 @@ La prednisone (H02AB07) reste dans le dépôt de parsing mais n'est pas modélis
 ## Prérequis
 
 ```r
-install.packages(c("tidyverse", "readxl", "stringi", "patchwork", "forecast"))
+install.packages(c("tidyverse", "readxl", "stringi", "patchwork", "forecast",
+                   "quarto", "plotly", "DT", "htmltools"))
 ```
+
+Le rapport HTML demande aussi l'outil **Quarto** (fourni avec RStudio depuis 2022.07, sinon <https://quarto.org>). Sans Quarto, `main.R` tourne quand même et signale que le rapport n'est pas généré.
 
 Les séries doivent avoir été écrites par `main.R` du dépôt `Parsing_MEDIC_AM_data`, dans `outpout/series/atc_mois.rds`, `atc_trimestre.rds` et `atc_semestre.rds`. Par défaut, les deux dépôts sont côte à côte :
 
@@ -56,9 +61,12 @@ mesure            <- "nb_boite_par_jour"     # boîtes / jours calendaires
 atc_modeles       <- c("H02AB06", "N05AN01", "N05AH04", "N06BA04", "C09CA03")
 frequences        <- c("mois", "trimestre", "semestre")
 min_jours_rupture <- 1                       # jours de rupture minimaux pour qu'une période soit "en rupture"
-split             <- "premiere_rupture"      # ou une date fixe "2022-01-01"
+split             <- "2022-01-01"            # découpage commun, ou "premiere_rupture"
 date_defaut       <- "2022-01-01"
 min_train_annees  <- 3
+quantiles_seuil   <- c(0.80, 0.90, 0.95)     # seuils du MP testés (NULL : config/parametres_mp.csv)
+generer_pdf       <- TRUE                    # un PDF par variante et fréquence
+generer_rapport   <- TRUE                    # rapport HTML (Quarto)
 ```
 
 **Sorties :**
@@ -71,6 +79,8 @@ min_train_annees  <- 3
 | `outpout/resultats/evaluation_par_atc.csv` | Évaluation par ATC (si un fichier de ruptures est présent) |
 | `outpout/resultats/evaluation_resume.csv` | Évaluation agrégée par variante, fréquence, jeu de ruptures et signal |
 | `outpout/graphiques/<freq>_<variante>.pdf` | Un PDF par variante, une page par ATC |
+| `outpout/rapport_comparaison.html` | Rapport de comparaison interactif, un seul fichier autonome (section 6). **Non diffusable** : il contient les dates de rupture |
+| `outpout/resultats/ruptures.rds`, `periodes_ref.rds` | Données lues par le rapport |
 | `outpout/logs/ruptures_ignorees.csv` | Ruptures non rattachées : molécule inconnue, ATC non suivi, sans date… |
 
 ---
@@ -125,13 +135,15 @@ Le **Matrix Profile** (MP) mesure, pour chaque fenêtre de *m* périodes, la dis
 
 Une ligne correspond à une configuration. Chaque configuration est lancée **avec et sans** les périodes COVID dans l'apprentissage (`exclure_covid = c(FALSE, TRUE)`). Le nom de variante est de la forme `MP ab m=6 brute sans-covid`.
 
+**Grille de seuils :** `run_grille_mp(quantiles_seuil = c(0.80, 0.90, 0.95))` remplace la colonne `quantile_seuil` du fichier et lance chaque configuration à chacun des seuils. Le nom de variante prend alors le suffixe `q80`, `q90`, `q95` (ex. `MP ab m=12 brute sans-covid q90 | STL+ETS residus`). Un seuil plus bas donne plus d'alertes : plus de détections, mais aussi plus de fausses alertes.
+
 > **Semestre :** environ 22 points de 2015 à 2025, donc peu de fenêtres d'apprentissage. Les résultats sont fragiles.
 
 ### Découpage apprentissage / test : `choisir_split()`
 
 * **`split = "premiere_rupture"` :** l'apprentissage s'arrête juste avant la période contenant la **première rupture** de l'ATC (tous types). Aucune rupture n'est donc vue à l'entraînement.
 * **Repli sur `date_defaut` :** si l'ATC n'a pas de rupture, ou si sa première rupture laisse moins de `min_train_annees` ans (ou moins de 2m+1 points) d'apprentissage. La raison est indiquée dans `split_source`. Les ruptures restées dans l'apprentissage sont comptées dans `n_ruptures_apprentissage`.
-* **`split = "2022-01-01"` :** date fixe pour tous les ATC.
+* **`split = "2022-01-01"` (défaut de `main.R`) :** date fixe pour tous les ATC et toutes les fréquences. Les fréquences sont ainsi évaluées sur les mêmes ruptures. Les ruptures antérieures restent dans l'apprentissage.
 
 ### Lancer une grille : `run_grille_mp()`
 
@@ -229,6 +241,28 @@ Le graphique reprend la mise en forme du modèle ETS 1 :
 * les anomalies basses (petits points rouges) et les signaux persistants (gros points).
 
 Avec prétraitement, un **panneau intermédiaire** montre la série transmise au Matrix Profile (résidus ou série désaisonnalisée, en log), avec la spécification du modèle estimé. Le **dernier panneau** montre le score du Matrix Profile et son seuil. Une ligne pointillée verticale marque le début du test.
+
+---
+
+## 6. Rapport HTML : `rapport/rapport_comparaison.qmd`
+
+Rendu par `main.R` (`generer_rapport = TRUE`) dans `outpout/rapport_comparaison.html`, avec le package R `quarto` s'il est installé, sinon directement avec l'outil `quarto`. Les messages de Quarto sont affichés : en cas d'erreur, ils indiquent le bloc fautif du `.qmd`. C'est un fichier unique, autonome et lisible hors ligne. Il peut aussi être rendu à la main après un `main.R` :
+
+```r
+quarto::quarto_render("rapport/rapport_comparaison.qmd",
+                      execute_params = list(dir_resultats = normalizePath("outpout/resultats")))
+```
+
+Contenu :
+* **Synthèse :** nombre de variantes, ruptures, meilleure variante par fréquence, avertissement si le découpage diffère selon la fréquence ;
+* **Sensibilité contre fausses alertes / an :** un point par variante, couleur = prétraitement ; des traits gris relient les seuils d'une même configuration (courbe de compromis) ; un onglet par jeu de ruptures et signal ;
+* **Tableau des évaluations :** triable ; la recherche accepte plusieurs mots (ex. `mois SARIMA q90`) ;
+* **Sensibilité par ATC :** carte de chaleur variante × ATC ;
+* **Fréquence des alertes :** calculée sans les ruptures, donc disponible même sans fichier de ruptures ;
+* **Vue par ATC :** un onglet par fréquence puis par ATC. En haut, la série, avec les prévisions à un pas et la série désaisonnalisée à afficher depuis la légende. En bas, une ligne par variante avec ses alertes. En fond, COVID et ruptures ;
+* **Qualité des prétraitements** (MAPE) et **découpages**.
+
+Les sections d'évaluation n'apparaissent que si un fichier de ruptures est présent.
 
 ---
 

@@ -228,6 +228,9 @@ mp_atc <- function(df, date_split, m, normalisation = "z", quantile_seuil = 0.95
 #' @param normalisations_pretraitement Normalisations lancées quand la série est
 #'   prétraitée (défaut `"brute"`) ; sans prétraitement, toutes celles de `parametres`.
 #' @param nettoyer_aberrants Voir `pretraiter_serie()`.
+#' @param quantiles_seuil Quantiles du seuil à tester (ex. `c(0.80, 0.90, 0.95)`), qui
+#'   remplacent la colonne `quantile_seuil` de `parametres`. Le nom de variante porte
+#'   alors le suffixe `q80`, `q90`… (`NULL` : colonne de `parametres`, sans suffixe).
 #' @param split,date_defaut,min_train_annees Voir `choisir_split()`.
 #' @return Résultats au format commun, toutes variantes empilées. Colonnes de
 #'   variante : `modele, variante, mode, m, normalisation, exclure_covid,
@@ -237,17 +240,22 @@ run_grille_mp <- function(series, ruptures, parametres, periodes_ref = NULL,
                           modes = "ab", exclure_covid = c(FALSE, TRUE),
                           pretraitements = pretraitements_defaut,
                           normalisations_pretraitement = "brute",
-                          nettoyer_aberrants = TRUE,
+                          nettoyer_aberrants = TRUE, quantiles_seuil = NULL,
                           split = "premiere_rupture", date_defaut = "2022-01-01",
                           min_train_annees = 3) {
 
   parametres <- parametres %>% filter(freq %in% names(series))
+  if (!is.null(quantiles_seuil)) {
+    parametres <- parametres %>% select(-quantile_seuil) %>% distinct() %>%
+      tidyr::expand_grid(quantile_seuil = quantiles_seuil)
+  }
   configs <- parametres %>%
     tidyr::expand_grid(mode = modes, exclure_covid = exclure_covid,
                        pretraitements %>% rename(sortie_pretraitement = sortie)) %>%
     filter(pretraitement == "aucun" | normalisation %in% normalisations_pretraitement) %>%
     mutate(variante = sprintf("MP %s m=%d %s %s", mode, as.integer(m), normalisation,
                               if_else(exclure_covid, "sans-covid", "avec-covid")),
+           variante = if (is.null(quantiles_seuil)) variante else sprintf("%s q%02.0f", variante, 100 * quantile_seuil),
            variante = if_else(pretraitement == "aucun", variante,
                               paste(variante, "|", label_pretraitement(pretraitement, sortie_pretraitement))))
 

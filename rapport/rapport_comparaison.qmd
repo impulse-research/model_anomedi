@@ -1,0 +1,349 @@
+---
+title: "Anomedi - comparaison des détecteurs de ruptures"
+subtitle: "Matrix Profile, avec et sans prétraitement des séries"
+date: today
+lang: fr
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    page-layout: full
+    theme: default      # pas de police externe : rendu identique hors ligne
+execute:
+  echo: false
+  warning: false
+  message: false
+params:
+  dir_resultats: "../outpout/resultats"
+---
+
+```{r setup}
+# Rapport généré par main.R (quarto::quarto_render). Il lit les sorties de
+# outpout/resultats/ : resultats.rds, ruptures.rds, periodes_ref.rds,
+# evaluation_*.csv (si un fichier de ruptures est présent), erreurs_pretraitement.csv,
+# splits_mp.csv. Fichier non diffusé : il contient les dates de rupture.
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(readr); library(stringr); library(purrr)
+  library(plotly); library(DT); library(htmltools)
+})
+
+d <- params$dir_resultats
+lire_rds <- function(f) { p <- file.path(d, f); if (file.exists(p)) readRDS(p) else NULL }
+lire_csv <- function(f) { p <- file.path(d, f); if (file.exists(p)) read_csv(p, show_col_types = FALSE) else NULL }
+
+resultats    <- lire_rds("resultats.rds")
+if (is.null(resultats)) stop("resultats.rds introuvable dans ", d)
+ruptures     <- lire_rds("ruptures.rds")
+if (!is.null(ruptures) && nrow(ruptures) == 0) ruptures <- NULL
+periodes_ref <- lire_rds("periodes_ref.rds")
+eval_resume  <- lire_csv("evaluation_resume.csv")
+eval_par_atc <- lire_csv("evaluation_par_atc.csv")
+erreurs      <- lire_csv("erreurs_pretraitement.csv")
+splits       <- lire_csv("splits_mp.csv")
+avec_eval    <- !is.null(eval_resume) && !is.null(ruptures)
+
+ordre_freq <- c("mois", "trimestre", "semestre")
+ordre_pre  <- c("brut", "SARIMA residus", "STL+ETS residus", "STL cvs")
+couleurs_pre <- c("brut" = "#4C78A8", "SARIMA residus" = "#F58518",
+                  "STL+ETS residus" = "#54A24B", "STL cvs" = "#B279A2")
+
+# Attributs des variantes (le nom de variante est commun aux fréquences)
+variantes <- resultats %>%
+  distinct(variante, freq, m, normalisation, exclure_covid, quantile_seuil) %>%
+  mutate(
+    pretraitement = if_else(str_detect(variante, " \\| "), str_remove(variante, "^.* \\| "), "brut"),
+    pretraitement = factor(pretraitement, levels = union(ordre_pre, unique(pretraitement))),
+    covid = if_else(exclure_covid, "sans-covid", "avec-covid"),
+    label = str_remove(variante, "^MP [a-z]+ "),
+    config = str_remove(variante, " q[0-9]+"),          # variante sans le seuil : relie les seuils d'une même configuration
+    freq = factor(freq, levels = intersect(ordre_freq, unique(freq)))
+  ) %>%
+  arrange(freq, pretraitement, m, normalisation, covid, quantile_seuil)
+
+freqs <- levels(droplevels(variantes$freq))
+noms_atc <- resultats %>% distinct(code_atc, libelle) %>% arrange(code_atc)
+
+pct <- function(x) sprintf("%.0f %%", 100 * x)
+```
+
+```{r init-widgets}
+# Les widgets imprimés dans des boucles (onglets) ont besoin que leurs
+# dépendances JavaScript soient chargées une première fois.
+div(style = "display:none",
+    plot_ly(x = 1, y = 1, type = "scatter", mode = "markers"),
+    datatable(data.frame(a = 1)))
+```
+
+## Synthèse
+
+```{r synthese, results = "asis"}
+bornes <- range(resultats$date)
+cat(sprintf("* **%d variantes** du Matrix Profile, **%d ATC**, fréquences : %s.\n",
+            n_distinct(variantes$variante), nrow(noms_atc), paste(freqs, collapse = ", ")))
+cat(sprintf("* Séries de %s à %s.\n", format(bornes[1], "%m/%Y"), format(bornes[2], "%m/%Y")))
+cat(sprintf("* Prétraitements : %s.\n", paste(levels(droplevels(variantes$pretraitement)), collapse = ", ")))
+if (avec_eval) {
+  cat(sprintf("* Ruptures : **%d** (%d confirmées) sur %d ATC.\n", nrow(ruptures),
+              sum(ruptures$Type == "Rupture confirmée"), n_distinct(ruptures$code_atc)))
+} else {
+  cat("* **Pas de fichier de ruptures** : le rapport montre les alertes et la qualité des prétraitements, sans évaluation.\n")
+}
+```
+
+```{r meilleures, results = "asis", eval = avec_eval}
+cat("\n**Meilleure variante par fréquence** (ruptures confirmées, signal `anomalie_basse`, tri : sensibilité puis fausses alertes / an) :\n\n")
+meilleures <- eval_resume %>%
+  filter(jeu == "confirmees", signal == "anomalie_basse") %>%
+  group_by(freq) %>% arrange(desc(sensibilite), fausses_alertes_par_an, desc(precision_periodes)) %>% slice(1) %>% ungroup() %>%
+  mutate(freq = factor(freq, levels = ordre_freq)) %>% arrange(freq)
+for (k in seq_len(nrow(meilleures))) {
+  b <- meilleures[k, ]
+  cat(sprintf("* %s : `%s`, sensibilité %s (%d / %d), %.2f fausse(s) alerte(s) / an, précision %s, rappel %s.\n",
+              b$freq, b$variante, pct(b$sensibilite), b$n_detectees, b$n_ruptures,
+              b$fausses_alertes_par_an, pct(b$precision_periodes), pct(b$rappel_periodes)))
+}
+```
+
+```{r eval-avert, results = "asis", eval = avec_eval}
+# Avertissement : découpages différents selon la fréquence
+if (!is.null(splits)) {
+  diff_split <- splits %>% filter(!is.na(date_split)) %>% distinct(code_atc, date_split) %>% count(code_atc) %>% filter(n > 1)
+  if (nrow(diff_split) > 0) {
+    cat(sprintf("\n> Attention : le découpage apprentissage / test diffère selon la fréquence pour %s. Les sensibilités de fréquences différentes ne portent donc pas sur les mêmes ruptures (voir « Découpages »).\n",
+                paste(diff_split$code_atc, collapse = ", ")))
+  }
+}
+```
+
+## Comparaison des variantes {.unnumbered}
+
+```{r pas-eval, results = "asis", eval = !avec_eval}
+cat("Sans fichier de ruptures, seule la fréquence des alertes est comparée.\n")
+```
+
+### Sensibilité et fausses alertes
+
+```{r scatter, results = "asis", eval = avec_eval}
+cat("Un point par variante. En haut à gauche : beaucoup de ruptures détectées, peu de fausses alertes. Les traits gris relient les seuils (`quantile_seuil`) d'une même configuration : c'est sa courbe de compromis. Les onglets séparent les jeux de ruptures et les signaux.\n\n")
+cat("::: {.panel-tabset}\n\n")
+for (j in c("confirmees", "toutes")) for (s in c("anomalie_basse", "signal_persistant")) {
+  cat(sprintf("#### %s / %s\n\n", j, s))
+  dd <- eval_resume %>% filter(jeu == j, signal == s) %>%
+    left_join(variantes %>% mutate(freq = as.character(freq)), by = c("variante", "freq"))
+  graphes <- map(freqs, function(f) {
+    df <- dd %>% filter(freq == f) %>% arrange(config, quantile_seuil)
+    plot_ly(df, x = ~fausses_alertes_par_an, y = ~sensibilite) %>%
+      add_lines(split = ~config, line = list(color = "rgba(120,120,120,0.35)", width = 1),
+                showlegend = FALSE, hoverinfo = "none") %>%
+      add_markers(
+            color = ~pretraitement, colors = couleurs_pre, legendgroup = ~pretraitement,
+            showlegend = (f == freqs[1]),
+            marker = list(size = 10, opacity = 0.8, line = list(width = 1, color = "white")),
+            text = ~sprintf("%s<br>seuil q = %.2f<br>sensibilité %s (%d/%d)<br>FA/an %.2f<br>précision %s, rappel %s<br>délai médian %s j",
+                            variante, quantile_seuil, pct(sensibilite), n_detectees, n_ruptures, fausses_alertes_par_an,
+                            pct(precision_periodes), pct(rappel_periodes), coalesce(as.character(delai_median_jours), "-")),
+            hoverinfo = "text") %>%
+      layout(xaxis = list(title = paste("Fausses alertes / an -", f), rangemode = "tozero"),
+             yaxis = list(title = "Sensibilité", tickformat = ".0%", range = c(-0.02, 1.02)))
+  })
+  p <- subplot(graphes, nrows = 1, shareY = TRUE, titleX = TRUE, margin = 0.04) %>%
+    layout(legend = list(orientation = "h", y = -0.25))
+  p$height <- 440
+  print(tagList(p))
+  cat("\n\n")
+}
+cat(":::\n\n")
+```
+
+### Tableau des évaluations
+
+```{r tableau, eval = avec_eval}
+tab <- eval_resume %>%
+  left_join(variantes %>% mutate(freq = as.character(freq)), by = c("variante", "freq")) %>%
+  transmute(freq = factor(freq, levels = ordre_freq), jeu = factor(jeu), signal = factor(signal),
+            pretraitement, m, normalisation = factor(normalisation), covid = factor(covid), q = quantile_seuil,
+            ruptures = n_ruptures, detectees = n_detectees, sensibilite,
+            fa_par_an = round(fausses_alertes_par_an, 2), precision = precision_periodes,
+            rappel = rappel_periodes, delai_median_j = delai_median_jours, variante) %>%
+  arrange(freq, jeu, signal, desc(sensibilite), fa_par_an) %>%
+  mutate(across(where(is.factor), as.character))   # filtres texte (les listes déroulantes de DT dépendent de selectize)
+datatable(tab, rownames = FALSE, class = "compact stripe nowrap",
+          options = list(pageLength = 25, scrollX = TRUE, order = list()),
+          colnames = c("Fréq.", "Jeu", "Signal", "Prétraitement", "m", "Normalisation", "COVID",
+                       "Seuil q", "Ruptures", "Détectées", "Sensibilité", "FA / an", "Précision", "Rappel",
+                       "Délai médian (j)", "Variante")) %>%
+  formatPercentage(c("sensibilite", "precision", "rappel"), 0) %>%
+  formatStyle("sensibilite", background = styleColorBar(c(0, 1), "#9ecae1"),
+              backgroundSize = "100% 80%", backgroundRepeat = "no-repeat", backgroundPosition = "center")
+```
+
+### Sensibilité par ATC
+
+```{r heatmap, results = "asis", eval = avec_eval && !is.null(eval_par_atc)}
+cat("Ruptures confirmées, signal `anomalie_basse`. Case vide : pas de rupture confirmée dans la période de test de l'ATC. Le survol donne le détail.\n\n")
+cat("::: {.panel-tabset}\n\n")
+for (f in freqs) {
+  cat(sprintf("#### %s\n\n", f))
+  h <- eval_par_atc %>% filter(freq == f, jeu == "confirmees", signal == "anomalie_basse") %>%
+    left_join(variantes %>% filter(freq == f) %>% select(variante, label, pretraitement), by = "variante") %>%
+    left_join(noms_atc, by = "code_atc") %>%
+    mutate(atc = paste(code_atc, libelle),
+           label = factor(label, levels = rev(variantes$label[variantes$freq == f])),
+           texte = sprintf("%s<br>%s<br>%d / %d ruptures, FA %d", label, atc, n_detectees, n_ruptures, n_fausses_alertes))
+  p <- plot_ly(h, x = ~atc, y = ~label, z = ~sensibilite, type = "heatmap", text = ~texte, hoverinfo = "text",
+               colorscale = list(c(0, "#f7fbff"), c(0.5, "#6baed6"), c(1, "#08306b")), zmin = 0, zmax = 1, colorbar = list(title = "Sensibilité", tickformat = ".0%")) %>%
+    layout(xaxis = list(title = ""), yaxis = list(title = ""), margin = list(l = 260))
+  p$height <- 160 + 22 * n_distinct(h$label)
+  print(tagList(p)); cat("\n\n")
+}
+cat(":::\n\n")
+```
+
+### Fréquence des alertes (sans les ruptures)
+
+```{r taux-alertes}
+taux <- resultats %>% filter(phase == "test") %>%
+  group_by(variante, freq, code_atc) %>%
+  summarise(annees = max(as.numeric(max(date) - min(date)) / 365.25, 1 / 12),
+            n_anomalies = sum(anomalie_basse, na.rm = TRUE),
+            n_persistants = sum(signal_persistant, na.rm = TRUE),
+            n_suites = { r <- rle(coalesce(anomalie_basse, FALSE)); sum(r$values) }, .groups = "drop") %>%
+  group_by(variante, freq) %>%
+  summarise(atc = n(), periodes_en_alerte = sum(n_anomalies), periodes_persistantes = sum(n_persistants),
+            suites_alertes_par_an_et_atc = round(sum(n_suites) / sum(annees), 2), .groups = "drop") %>%
+  left_join(variantes %>% mutate(freq = as.character(freq)) %>% select(variante, freq, pretraitement), by = c("variante", "freq")) %>%
+  mutate(freq = factor(freq, levels = ordre_freq)) %>%
+  relocate(freq, pretraitement) %>% arrange(freq, pretraitement, variante) %>%
+  mutate(across(where(is.factor), as.character))
+datatable(taux, rownames = FALSE, class = "compact stripe nowrap", options = list(pageLength = 15, scrollX = TRUE),
+          colnames = c("Fréq.", "Prétraitement", "Variante", "ATC", "Périodes en alerte",
+                       "Périodes persistantes", "Suites d'alertes / an / ATC"))
+```
+
+## Vue par ATC
+
+Panneau du haut : série observée (boîtes / jour). Les prévisions à un pas et la série désaisonnalisée des prétraitements s'affichent en cliquant sur la légende. Panneau du bas : une ligne par variante, un point par période de test en alerte (petit : `anomalie_basse` ; gros : `signal_persistant`). En fond : COVID en gris, ruptures confirmées en rouge, non confirmées en bleu ; trait pointillé : début du test.
+
+```{r fonction-atc}
+rect <- function(x0, x1, couleur, opacite) {
+  list(type = "rect", xref = "x", yref = "paper", x0 = as.character(x0), x1 = as.character(x1),
+       y0 = 0, y1 = 1, fillcolor = couleur, opacity = opacite, line = list(width = 0), layer = "below")
+}
+
+graphique_atc <- function(f, atc) {
+  r <- resultats %>% filter(freq == f, code_atc == atc) %>%
+    select(-any_of("pretraitement")) %>%          # remplacé par le libellé court de `variantes`
+    left_join(variantes %>% filter(freq == f) %>% select(variante, label, pretraitement), by = "variante")
+  labels <- variantes$label[variantes$freq == f]
+  labels <- labels[labels %in% r$label]
+
+  # Panneau 1 : série et sorties des prétraitements
+  obs <- r %>% distinct(date, observes) %>% arrange(date)
+  p1 <- plot_ly(obs, x = ~date, y = ~observes, type = "scatter", mode = "lines", name = "Observés",
+                line = list(color = "#1f3b73", width = 2), legendgroup = "serie")
+  for (pl in c("SARIMA residus", "STL+ETS residus")) {
+    pr <- r %>% filter(pretraitement == pl, !is.na(predits)) %>% filter(variante == first(variante)) %>% arrange(date)
+    if (nrow(pr) > 0) p1 <- p1 %>% add_trace(data = pr, x = ~date, y = ~predits, type = "scatter", mode = "lines",
+                                             name = paste("Prévu", pl), visible = "legendonly", inherit = FALSE,
+                                             line = list(color = couleurs_pre[[pl]], dash = "dash"))
+  }
+  cv <- r %>% filter(!is.na(desaisonnalisee)) %>% filter(variante == first(variante)) %>% arrange(date)
+  if (nrow(cv) > 0) p1 <- p1 %>% add_trace(data = cv, x = ~date, y = ~desaisonnalisee, type = "scatter", mode = "lines",
+                                           name = "Désaisonnalisée (STL)", visible = "legendonly", inherit = FALSE,
+                                           line = list(color = couleurs_pre[["STL cvs"]]))
+  p1 <- p1 %>% layout(yaxis = list(title = "Boîtes / jour"))
+
+  # Panneau 2 : alertes par variante
+  base <- tibble(date = min(r$date), label = labels)   # garde toutes les variantes sur l'axe
+  p2 <- plot_ly(base, x = ~date, y = ~label, type = "scatter", mode = "markers", showlegend = FALSE,
+                marker = list(opacity = 0), hoverinfo = "skip")
+  al <- r %>% filter(phase == "test", coalesce(anomalie_basse, FALSE))
+  for (pl in intersect(levels(variantes$pretraitement), as.character(unique(al$pretraitement)))) {
+    a <- al %>% filter(pretraitement == pl)
+    p2 <- p2 %>% add_trace(data = a, x = ~date, y = ~label, type = "scatter", mode = "markers",
+                           name = paste("Alertes", pl), inherit = FALSE,
+                           marker = list(color = couleurs_pre[[pl]], size = ifelse(coalesce(a$signal_persistant, FALSE), 11, 6),
+                                         line = list(width = 0.5, color = "white")),
+                           text = sprintf("%s<br>%s<br>score %.3g / seuil %.3g%s", a$label, a$periode, a$score, a$seuil,
+                                          ifelse(coalesce(a$signal_persistant, FALSE), "<br>persistant", "")),
+                           hoverinfo = "text")
+  }
+  p2 <- p2 %>% layout(yaxis = list(type = "category", categoryorder = "array", categoryarray = rev(labels),
+                                   title = "", tickfont = list(size = 10)))
+
+  # Fond : COVID, ruptures, début du test
+  formes <- list()
+  if (!is.null(periodes_ref)) for (k in seq_len(nrow(periodes_ref)))
+    formes[[length(formes) + 1]] <- rect(periodes_ref$Debut[k], periodes_ref$Fin[k], "grey", 0.15)
+  if (!is.null(ruptures)) {
+    ra <- ruptures %>% filter(code_atc == atc) %>% distinct(date_debut_rupture, date_fin_rupture, Type)
+    for (k in seq_len(nrow(ra)))
+      formes[[length(formes) + 1]] <- rect(ra$date_debut_rupture[k], ra$date_fin_rupture[k] + 1,
+                                           if (ra$Type[k] == "Rupture confirmée") "#c0392b" else "#2e6fd1", 0.18)
+  }
+  for (ds in as.character(unique(r$date_split)))
+    formes[[length(formes) + 1]] <- list(type = "line", xref = "x", yref = "paper", x0 = ds, x1 = ds, y0 = 0, y1 = 1,
+                                         line = list(color = "grey40", dash = "dot", width = 1))
+
+  h_haut <- 300
+  h_bas <- 40 + 18 * length(labels)
+  p <- subplot(p1, p2, nrows = 2, shareX = TRUE, titleY = TRUE,
+               heights = c(h_haut, h_bas) / (h_haut + h_bas), margin = 0.02) %>%
+    layout(hovermode = "closest",
+           margin = list(l = 230, t = 110, b = 40),
+           legend = list(orientation = "h", x = 0, y = 1.02, yanchor = "bottom"),
+           title = list(text = sprintf("%s %s - %s", atc, noms_atc$libelle[noms_atc$code_atc == atc], f),
+                        font = list(size = 15), x = 0, xanchor = "left", y = 0.99, yanchor = "top", yref = "container"))
+  p <- plotly_build(p)
+  p$x$layout$shapes <- formes        # après construction : subplot() écrase les formes ajoutées par layout()
+  p$height <- h_haut + h_bas + 150   # hauteur du conteneur HTML (sinon le graphique déborde)
+  p
+}
+```
+
+```{r vue-atc, results = "asis"}
+cat("::: {.panel-tabset}\n\n")
+for (f in freqs) {
+  cat(sprintf("### %s\n\n", f))
+  cat("::: {.panel-tabset}\n\n")
+  for (atc in sort(unique(resultats$code_atc[resultats$freq == f]))) {
+    cat(sprintf("#### %s %s\n\n", atc, noms_atc$libelle[noms_atc$code_atc == atc]))
+    print(tagList(graphique_atc(f, atc)))
+    cat("\n\n")
+  }
+  cat(":::\n\n")
+}
+cat(":::\n\n")
+```
+
+## Qualité des prétraitements
+
+Erreur de prévision à un pas sur la période de test, hors COVID (sorties « résidus » seulement). Un prétraitement qui prévoit mal la demande normale produit des résidus bruités, donc des alertes peu fiables.
+
+```{r erreurs, eval = !is.null(erreurs)}
+moy <- erreurs %>% group_by(pretraitement, freq) %>%
+  summarise(mape_moyen = round(mean(mape), 1), mdape_moyen = round(mean(mdape), 1), .groups = "drop") %>%
+  mutate(freq = factor(freq, levels = ordre_freq)) %>% arrange(freq, mape_moyen)
+datatable(moy, rownames = FALSE, class = "compact stripe nowrap", options = list(dom = "t", pageLength = 20, scrollX = TRUE),
+          colnames = c("Prétraitement", "Fréq.", "MAPE moyen (%)", "MdAPE moyen (%)"))
+```
+
+```{r erreurs-detail, eval = !is.null(erreurs)}
+datatable(erreurs %>% mutate(across(c(mape, mdape), ~ round(.x, 1)), freq = factor(freq, levels = ordre_freq)) %>%
+            select(freq, code_atc, libelle, pretraitement, date_split, n_test, mape, mdape, specification) %>%
+            arrange(freq, code_atc, mape) %>% mutate(across(where(is.factor), as.character)),
+          rownames = FALSE, class = "compact stripe nowrap", options = list(pageLength = 15, scrollX = TRUE),
+          colnames = c("Fréq.", "ATC", "Libellé", "Prétraitement", "Début test", "Périodes", "MAPE (%)",
+                       "MdAPE (%)", "Modèle estimé"))
+```
+
+## Découpages
+
+```{r splits, eval = !is.null(splits)}
+datatable(splits %>% distinct(freq, code_atc, date_split, split_source) %>%
+            mutate(freq = factor(freq, levels = ordre_freq)) %>% arrange(code_atc, freq),
+          rownames = FALSE, class = "compact stripe nowrap", options = list(dom = "t", pageLength = 50, scrollX = TRUE),
+          colnames = c("Fréq.", "ATC", "Début du test", "Origine"))
+```
