@@ -3,3 +3,4 @@
 .RData
 data/*.xlsx
 outpout/
+*.zip

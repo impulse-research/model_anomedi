@@ -22,6 +22,10 @@
 #
 # Implémentation native plutôt que tsmp : séries courtes (≤ ~130 points) donc calcul
 # exact instantané, AB-join + seuil d'apprentissage + normalisation brute maîtrisés.
+#
+# Prétraitement (R/pretraitement.R) : le MP peut porter sur la série observée
+# ("aucun") ou sur une série prétraitée (résidus SARIMA ou STL + ETS, série
+# désaisonnalisée STL). Avec prétraitement, seule la normalisation brute est lancée.
 
 `%||%` <- function(a, b) if (is.null(a)) b else a
 
@@ -131,13 +135,17 @@ choisir_split <- function(dates, ruptures_atc, split = "premiere_rupture", date_
 #' @param mode `"ab"` ou `"self"`.
 #' @param exclure_covid Met à NA les valeurs d'apprentissage dans les périodes de référence.
 #' @param periodes_ref Sortie de `get_periodes_reference()`.
-#' @return Résultats au format commun (une ligne par date).
+#' @param x Série transmise au détecteur, alignée sur `df` trié par date
+#'   (`NULL` : `df$valeur`). Voir `transformer_serie()`.
+#' @return Résultats au format commun (une ligne par date) ; `observes` reste la
+#'   valeur observée, `serie_detectee` la série vue par le MP.
 mp_atc <- function(df, date_split, m, normalisation = "z", quantile_seuil = 0.95, n_persistance = 2,
-                   mode = c("ab", "self"), exclure_covid = FALSE, periodes_ref = NULL) {
+                   mode = c("ab", "self"), exclure_covid = FALSE, periodes_ref = NULL, x = NULL) {
   mode <- match.arg(mode)
   df <- df %>% arrange(date)
   freq <- df$freq[1]
-  x <- df$valeur
+  if (is.null(x)) x <- df$valeur
+  stopifnot(length(x) == nrow(df))
   n <- length(x)
   train <- df$date < date_split
 
@@ -197,6 +205,7 @@ mp_atc <- function(df, date_split, m, normalisation = "z", quantile_seuil = 0.95
       code_atc, libelle, freq, date, periode,
       phase = if_else(train, "apprentissage", "test"),
       observes = valeur,
+      serie_detectee = x,
       predits = NA_real_, ic_inf = NA_real_, ic_sup = NA_real_,
       score = score, seuil = seuil,
       sens = case_when(is.na(basse) ~ NA_character_, basse ~ "basse", TRUE ~ "haute"),
@@ -205,7 +214,7 @@ mp_atc <- function(df, date_split, m, normalisation = "z", quantile_seuil = 0.95
     )
 }
 
-#' Lance le Matrix Profile sur tous les ATC, fréquences et configurations
+#' Lance le Matrix Profile sur tous les ATC, fréquences, configurations et prétraitements
 #'
 #' @param series Liste nommée par fréquence de sorties de `read_series()`
 #'   (ex. `list(mois = ..., trimestre = ..., semestre = ...)`).
@@ -214,40 +223,72 @@ mp_atc <- function(df, date_split, m, normalisation = "z", quantile_seuil = 0.95
 #' @param periodes_ref Sortie de `get_periodes_reference()`.
 #' @param modes `"ab"` et/ou `"self"`.
 #' @param exclure_covid `FALSE` et/ou `TRUE` (les deux sont testés par défaut).
+#' @param pretraitements Table `pretraitement, sortie` (défaut `pretraitements_defaut`,
+#'   voir R/pretraitement.R).
+#' @param normalisations_pretraitement Normalisations lancées quand la série est
+#'   prétraitée (défaut `"brute"`) ; sans prétraitement, toutes celles de `parametres`.
+#' @param nettoyer_aberrants Voir `pretraiter_serie()`.
 #' @param split,date_defaut,min_train_annees Voir `choisir_split()`.
 #' @return Résultats au format commun, toutes variantes empilées. Colonnes de
 #'   variante : `modele, variante, mode, m, normalisation, exclure_covid,
-#'   quantile_seuil, n_persistance, date_split, split_source`.
+#'   quantile_seuil, n_persistance, pretraitement, sortie_pretraitement,
+#'   specification, date_split, split_source`.
 run_grille_mp <- function(series, ruptures, parametres, periodes_ref = NULL,
                           modes = "ab", exclure_covid = c(FALSE, TRUE),
+                          pretraitements = pretraitements_defaut,
+                          normalisations_pretraitement = "brute",
+                          nettoyer_aberrants = TRUE,
                           split = "premiere_rupture", date_defaut = "2022-01-01",
                           min_train_annees = 3) {
 
   parametres <- parametres %>% filter(freq %in% names(series))
   configs <- parametres %>%
-    tidyr::expand_grid(mode = modes, exclure_covid = exclure_covid) %>%
+    tidyr::expand_grid(mode = modes, exclure_covid = exclure_covid,
+                       pretraitements %>% rename(sortie_pretraitement = sortie)) %>%
+    filter(pretraitement == "aucun" | normalisation %in% normalisations_pretraitement) %>%
     mutate(variante = sprintf("MP %s m=%d %s %s", mode, as.integer(m), normalisation,
-                              if_else(exclure_covid, "sans-covid", "avec-covid")))
+                              if_else(exclure_covid, "sans-covid", "avec-covid")),
+           variante = if_else(pretraitement == "aucun", variante,
+                              paste(variante, "|", label_pretraitement(pretraitement, sortie_pretraitement))))
+
+  # Les transformations ne dépendent que de (fréquence, ATC, découpage, prétraitement) :
+  # elles sont calculées une fois et réutilisées entre configurations.
+  cache <- new.env()
+  transformer <- function(df, date_split, pretraitement, sortie) {
+    cle <- paste(df$freq[1], df$code_atc[1], date_split, pretraitement, sortie, sep = "|")
+    if (!exists(cle, envir = cache, inherits = FALSE)) {
+      assign(cle, transformer_serie(df, date_split, pretraitement, sortie, periodes_ref, nettoyer_aberrants),
+             envir = cache)
+    }
+    get(cle, envir = cache, inherits = FALSE)
+  }
 
   journal_split <- list()
   res <- pmap_dfr(configs, function(freq, m, normalisation, quantile_seuil, n_persistance,
-                                    mode, exclure_covid, variante, ...) {
+                                    mode, exclure_covid, pretraitement, sortie_pretraitement,
+                                    variante, ...) {
     s <- series[[freq]]
     s %>%
       group_split(code_atc) %>%
       map_dfr(function(df) {
+        df <- df %>% arrange(date)
         atc <- df$code_atc[1]
         r_atc <- ruptures %>% filter(code_atc == atc)
         sp <- choisir_split(df$date, r_atc, split, date_defaut, min_train_annees, min_points = 2 * m + 1)
         journal_split[[length(journal_split) + 1]] <<- tibble(
           variante = variante, freq = freq, code_atc = atc, date_split = sp$date_split, split_source = sp$source)
         if (is.na(sp$date_split)) return(tibble())
+        tr <- transformer(df, sp$date_split, pretraitement, sortie_pretraitement)
+        if (is.null(tr)) return(tibble())
         mp_atc(df, sp$date_split, m = m, normalisation = normalisation, quantile_seuil = quantile_seuil,
                n_persistance = n_persistance, mode = mode, exclure_covid = exclure_covid,
-               periodes_ref = periodes_ref) %>%
-          mutate(modele = "Matrix Profile", variante = variante, mode = mode, m = as.integer(m),
+               periodes_ref = periodes_ref, x = tr$x) %>%
+          mutate(predits = tr$predits, desaisonnalisee = tr$cvs,
+                 modele = "Matrix Profile", variante = variante, mode = mode, m = as.integer(m),
                  normalisation = normalisation, exclure_covid = exclure_covid,
                  quantile_seuil = quantile_seuil, n_persistance = as.integer(n_persistance),
+                 pretraitement = pretraitement, sortie_pretraitement = sortie_pretraitement,
+                 specification = tr$desc,
                  date_split = sp$date_split, split_source = sp$source,
                  n_ruptures_apprentissage = sum(r_atc$date_debut_rupture < sp$date_split))
       })

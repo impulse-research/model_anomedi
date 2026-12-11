@@ -1,18 +1,24 @@
-# 🔎 Détection de ruptures Medic'AM — Matrix Profile
+# Détection de ruptures Medic'AM — Matrix Profile avec prétraitement des séries
 
 Ce dépôt teste des modèles de détection de ruptures d'approvisionnement sur les séries de dispensation **Medic'AM**. Les séries sont produites par le dépôt `Parsing_MEDIC_AM_data`.
 
-Le premier modèle est le **Matrix Profile**, appliqué à tous les ATC d'intérêt au mois, au trimestre et au semestre. Les résultats suivent un **format commun** : d'autres modèles (ETS, …) pourront être ajoutés puis évalués et tracés avec les mêmes fonctions.
+Le détecteur est le **Matrix Profile** (détection de motifs inédits). Il est appliqué sur 5 ATC (prednisolone H02AB06, lithium N05AN01, quétiapine N05AH04, méthylphénidate N06BA04, valsartan C09CA03), au mois, au trimestre et au semestre, soit :
+
+* à la **série observée** (sans prétraitement) ;
+* à une **série prétraitée**, dont la tendance et/ou la saison ont été retirées : résidus d'un SARIMA, résidus d'un STL + ETS, ou série désaisonnalisée par STL.
+
+La prednisone (H02AB07) reste dans le dépôt de parsing mais n'est pas modélisée. Les résultats suivent un **format commun** : d'autres modèles (ETS, …) pourront être ajoutés puis évalués et tracés avec les mêmes fonctions.
 
 ---
 
-## 🛠️ Structure
+## Structure
 
 ```text
 .
 ├── R/
 │   ├── import.R        # séries, ruptures (dernière version du fichier), périodes de référence
 │   ├── modele_mp.R     # Matrix Profile (implémentation native), découpage apprentissage / test
+│   ├── pretraitement.R # prétraitements avant détection : résidus SARIMA / STL + ETS, série désaisonnalisée STL
 │   ├── evaluation.R    # sensibilité, délai, fausses alertes, précision / rappel par période
 │   └── graphiques.R    # graphique commun à tous les modèles
 ├── config/
@@ -24,10 +30,10 @@ Le premier modèle est le **Matrix Profile**, appliqué à tous les ATC d'intér
 └── main.R
 ```
 
-## 📋 Prérequis
+## Prérequis
 
 ```r
-install.packages(c("tidyverse", "readxl", "stringi", "patchwork"))
+install.packages(c("tidyverse", "readxl", "stringi", "patchwork", "forecast"))
 ```
 
 Les séries doivent avoir été écrites par `main.R` du dépôt `Parsing_MEDIC_AM_data`, dans `outpout/series/atc_mois.rds`, `atc_trimestre.rds` et `atc_semestre.rds`. Par défaut, les deux dépôts sont côte à côte :
@@ -40,13 +46,14 @@ parent/
 
 ---
 
-## 🚀 Utilisation
+## Utilisation
 
 Ajuster les paramètres en tête de `main.R`, puis lancer le script :
 
 ```r
 chemin_series     <- "../Parsing_MEDIC_AM_data/outpout/series"
-mesure            <- "nb_boite_par_jour"     # ou "nb_ddd_par_jour"
+mesure            <- "nb_boite_par_jour"     # boîtes / jours calendaires
+atc_modeles       <- c("H02AB06", "N05AN01", "N05AH04", "N06BA04", "C09CA03")
 frequences        <- c("mois", "trimestre", "semestre")
 min_jours_rupture <- 1                       # jours de rupture minimaux pour qu'une période soit "en rupture"
 split             <- "premiere_rupture"      # ou une date fixe "2022-01-01"
@@ -58,10 +65,11 @@ min_train_annees  <- 3
 
 | Fichier | Contenu |
 |---|---|
-| `outpout/resultats/resultats_mp.rds` / `.csv` | Résultats au format commun, toutes variantes |
+| `outpout/resultats/resultats.rds` / `.csv` | Résultats au format commun, toutes variantes (avec et sans prétraitement) |
+| `outpout/resultats/erreurs_pretraitement.csv` | Qualité des prétraitements « résidus » : erreur de prévision à un pas sur le test (MAPE, MdAPE), sans besoin des ruptures |
 | `outpout/resultats/splits_mp.csv` | Date de fin d'apprentissage par ATC et variante, et sa justification |
-| `outpout/resultats/evaluation_mp_par_atc.csv` | Évaluation par ATC |
-| `outpout/resultats/evaluation_mp_resume.csv` | Évaluation agrégée par variante, fréquence, jeu de ruptures et signal |
+| `outpout/resultats/evaluation_par_atc.csv` | Évaluation par ATC (si un fichier de ruptures est présent) |
+| `outpout/resultats/evaluation_resume.csv` | Évaluation agrégée par variante, fréquence, jeu de ruptures et signal |
 | `outpout/graphiques/<freq>_<variante>.pdf` | Un PDF par variante, une page par ATC |
 | `outpout/logs/ruptures_ignorees.csv` | Ruptures non rattachées : molécule inconnue, ATC non suivi, sans date… |
 
@@ -117,7 +125,7 @@ Le **Matrix Profile** (MP) mesure, pour chaque fenêtre de *m* périodes, la dis
 
 Une ligne correspond à une configuration. Chaque configuration est lancée **avec et sans** les périodes COVID dans l'apprentissage (`exclure_covid = c(FALSE, TRUE)`). Le nom de variante est de la forme `MP ab m=6 brute sans-covid`.
 
-> ⚠️ **Semestre :** environ 22 points de 2015 à 2025, donc peu de fenêtres d'apprentissage. Les résultats sont fragiles.
+> **Semestre :** environ 22 points de 2015 à 2025, donc peu de fenêtres d'apprentissage. Les résultats sont fragiles.
 
 ### Découpage apprentissage / test : `choisir_split()`
 
@@ -135,6 +143,39 @@ resultats <- run_grille_mp(series, ruptures, parametres, periodes_ref,
 
 ---
 
+## 2 bis. Prétraitement avant détection : `R/pretraitement.R`
+
+Sur la série observée, le Matrix Profile voit la tendance et la saison. Comme une série en hausse n'est jamais « basse », les ruptures passent inaperçues. Le prétraitement transmet au détecteur une série débarrassée de ces composantes. La série observée reste dans `observes` ; la série vue par le MP est dans `serie_detectee`.
+
+| `pretraitement` | `sortie` | Série transmise au Matrix Profile | Suffixe de variante |
+|---|---|---|---|
+| `aucun` | — | Série observée (comportement historique) | aucun |
+| `SARIMA` | `residus` | log observé − log prévu à un pas (`auto.arima` saisonnier) | `\| SARIMA residus` |
+| `STL + ETS` | `residus` | log observé − (saison STL + prévision ETS à un pas) | `\| STL+ETS residus` |
+| `STL + ETS` | `cvs` | log observé − saison STL (tendance + reste : le niveau est conservé) | `\| STL cvs` |
+
+* **Résidus :** tendance et saison sont retirées, il ne reste que l'imprévu.
+* **Série désaisonnalisée (`cvs`) :** seule la saison est retirée. Une baisse durable du niveau reste visible.
+* **Pas de fuite d'information :** les paramètres (SARIMA, STL, ETS) sont estimés sur l'apprentissage seul, puis appliqués sans réestimation à toute la série. Les prévisions de test n'utilisent que le passé. La saison STL du test est celle du dernier cycle appris.
+* **Estimation (`pretraiter_serie()`) :** log ; périodes de référence (COVID) interpolées dans l'apprentissage ; valeurs aberrantes de l'apprentissage remplacées (`forecast::tsclean`, option `nettoyer_aberrants`).
+* **Série transmise :** elle est calculée sur le log **observé**, COVID et valeurs aberrantes compris. L'option `exclure_covid` du MP garde donc son sens.
+* **Normalisation :** les séries prétraitées ne sont analysées qu'en normalisation **brute** (`normalisations_pretraitement = "brute"`). La normalisation `z` effacerait la baisse de niveau des résidus qu'on cherche à détecter.
+
+```r
+resultats <- run_grille_mp(series, ruptures, parametres, periodes_ref,
+                           pretraitements = pretraitements_defaut,     # table pretraitement, sortie
+                           normalisations_pretraitement = "brute")
+erreurs_pretraitement(resultats, periodes_ref)   # MAPE / MdAPE à un pas des sorties "residus"
+```
+
+Exemple de nom de variante : `MP ab m=12 brute sans-covid | STL+ETS residus`.
+
+**Sans fichier de ruptures,** `main.R` tourne quand même : découpage à `date_defaut`, et seules les erreurs de prévision des prétraitements sont produites.
+
+> Qualité de prévision à un pas, mesurée lors d'un essai précédent (découpage 2023-01, test 2023-2025, MAPE moyen sur les 5 ATC) : au mois, SARIMA 6,0 % et STL + ETS 6,5 % ; au trimestre, 3,6 % et 4,8 % ; au semestre, 3,9 % et 4,8 %. Le naïf saisonnier faisait 9 à 11 %.
+
+---
+
 ## 3. Format commun des résultats
 
 C'est ce format qui permet de comparer les modèles : tout nouveau modèle doit le produire.
@@ -145,12 +186,15 @@ C'est ce format qui permet de comparer les modèles : tout nouveau modèle doit 
 | `freq`, `code_atc`, `libelle`, `date`, `periode` | Série et période |
 | `phase` | `"apprentissage"` ou `"test"` |
 | `observes` | Valeur observée |
-| `predits`, `ic_inf`, `ic_sup` | Prévision et intervalle (NA pour le Matrix Profile) |
-| `score`, `seuil` | Score d'anomalie et seuil (NA pour un modèle de prévision) |
+| `serie_detectee` | Série vue par le détecteur (= `observes` sans prétraitement, échelle log sinon) |
+| `predits` | Prévision à un pas du prétraitement (sorties `residus`), NA sinon |
+| `ic_inf`, `ic_sup` | Intervalle, si le modèle en fournit (NA pour le Matrix Profile) |
+| `desaisonnalisee` | Série désaisonnalisée STL, à l'échelle d'origine (prétraitement `STL + ETS`), NA sinon |
+| `score`, `seuil` | Score d'anomalie et seuil |
 | `anomalie_basse`, `signal_persistant` | Alertes (`TRUE` / `FALSE`) |
 | `date_split`, `split_source` | Découpage utilisé |
 
-Les colonnes propres au Matrix Profile s'y ajoutent : `mode`, `m`, `normalisation`, `exclure_covid`, `quantile_seuil`, `n_persistance`, `sens`, `n_ruptures_apprentissage`.
+Les colonnes propres au Matrix Profile s'y ajoutent : `mode`, `m`, `normalisation`, `exclure_covid`, `quantile_seuil`, `n_persistance`, `pretraitement`, `sortie_pretraitement`, `specification` (modèle de prétraitement estimé), `sens`, `n_ruptures_apprentissage`.
 
 ---
 
@@ -172,7 +216,7 @@ L'évaluation porte sur la **phase de test seulement**, avec **deux jeux** de ru
 ## 5. Graphiques : `graphique_modele()` et `sauver_graphiques()`
 
 ```r
-r <- resultats %>% filter(variante == "MP ab m=6 brute avec-covid", freq == "mois")
+r <- resultats %>% filter(variante == "MP ab m=6 brute avec-covid | STL+ETS residus", freq == "mois")
 graphique_modele("N05AH04", r, ruptures, periodes_ref)
 
 sauver_graphiques(resultats, ruptures, periodes_ref, dir = "outpout/graphiques")
@@ -181,15 +225,15 @@ sauver_graphiques(resultats, ruptures, periodes_ref, dir = "outpout/graphiques")
 Le graphique reprend la mise en forme du modèle ETS 1 :
 * en fond, la période COVID et les ruptures (confirmées en rouge, non confirmées en bleu) ;
 * la série observée ;
-* la prévision et son intervalle, **si le modèle en fournit** ;
+* avec prétraitement : la prévision à un pas (tirets noirs, sorties `residus`) et la série désaisonnalisée STL (vert), à l'échelle d'origine ; l'intervalle si le modèle en fournit ;
 * les anomalies basses (petits points rouges) et les signaux persistants (gros points).
 
-Pour le Matrix Profile, un **second panneau** montre le score et le seuil. Une ligne pointillée verticale marque le début du test.
+Avec prétraitement, un **panneau intermédiaire** montre la série transmise au Matrix Profile (résidus ou série désaisonnalisée, en log), avec la spécification du modèle estimé. Le **dernier panneau** montre le score du Matrix Profile et son seuil. Une ligne pointillée verticale marque le début du test.
 
 ---
 
-## ➕ Ajouter un modèle
+## Ajouter un modèle
 
 1. Écrire une fonction qui renvoie le **format commun** (section 3) pour un ATC, une fréquence et un découpage. `choisir_split()` peut être réutilisée pour avoir les mêmes découpages que le Matrix Profile.
-2. Empiler ses résultats avec ceux du Matrix Profile : `bind_rows(resultats_mp, resultats_ets)`.
+2. Empiler ses résultats avec ceux du Matrix Profile : `bind_rows(resultats_mp, resultats_autre)`. Un nouveau détecteur peut réutiliser `transformer_serie()` pour travailler sur les mêmes séries prétraitées.
 3. `evaluer_modeles()` et `sauver_graphiques()` fonctionnent sans modification.
